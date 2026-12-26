@@ -1,7 +1,7 @@
 """TCP stream reassembly for game packet capture.
 
 Tracks TCP sequence numbers per connection 4-tuple, handles out-of-order packets
-with a bounded cache, and reassembles ordered byte streams for message parsing.
+with a bounded cache, and splits each ordered byte stream into protocol frames.
 
 Reference: TcpStreamProcessor.cs from StarResonanceDps.
 """
@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from maasr_plugin_npcap.logger import logger
+from maasr_plugin_npcap.message_parser import FrameSplitter, carries_world_ntf
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -24,8 +25,7 @@ CACHE_TTL_SECONDS = 30.0
 GAP_TIMEOUT_SECONDS = 2.0
 IDLE_TIMEOUT_SECONDS = 10.0
 
-# Server detection signatures
-SERVER_SIGNATURE = bytes([0x00, 0x63, 0x33, 0x53, 0x42, 0x00])
+# Server detection signature, seen only during login
 LOGIN_RETURN_PREFIX = bytes(
     [0x00, 0x00, 0x00, 0x62, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01]
 )
@@ -62,11 +62,12 @@ class TcpStream:
     """State for a single TCP stream direction.
 
     Tracks expected sequence numbers, caches out-of-order segments,
-    and reassembles contiguous data for frame parsing.
+    reassembles contiguous data, and holds the frame split state.
     """
 
     def __init__(self) -> None:
         self.next_seq: int | None = None
+        self.frames = FrameSplitter()
         self.cache: OrderedDict[int, CacheEntry] = OrderedDict()
         self.last_activity: float = time.monotonic()
         self.gap_start_time: float | None = None
@@ -211,6 +212,8 @@ class TcpStream:
         for k in stale:
             del self.cache[k]
 
+        # The skipped bytes make a partially received frame unusable.
+        self.frames.clear()
         self.next_seq = seq
 
         # Try consuming from this point
@@ -233,6 +236,7 @@ class TcpStream:
     def reset(self) -> None:
         """Reset all stream state (on reconnect or idle timeout)."""
         self.next_seq = None
+        self.frames = FrameSplitter()
         self.cache.clear()
         self.last_activity = time.monotonic()
         self.gap_start_time = None
@@ -241,18 +245,18 @@ class TcpStream:
 class TcpReassembler:
     """Manages TCP stream reassembly for multiple connections.
 
-    Identifies game server endpoints by signature detection or local IP matching,
-    then reassembles TCP streams from servers into ordered byte data.
+    Identifies game server endpoints from packet content, then turns each of
+    their TCP streams into complete protocol frames.
     """
 
     def __init__(
-        self, on_data: Callable[[bytes], None], local_ips: set[str] | None = None
+        self, on_frame: Callable[[bytes], None], local_ips: set[str] | None = None
     ) -> None:
         """Initialize the reassembler.
 
         Args:
-            on_data: Callback invoked with reassembled contiguous byte data
-                from the server->client direction.
+            on_frame: Callback invoked with each complete frame from the
+                server->client direction.
             local_ips: Set of local IP addresses owned by the game process.
                 If provided, used as a pre-filter: packets whose dst_ip is
                 not in this set are discarded early. Server detection always
@@ -261,7 +265,7 @@ class TcpReassembler:
         self._streams: dict[StreamKey, TcpStream] = {}
         self._server_endpoints: set[ServerEndpoint] = set()
         self._local_ips: set[str] = local_ips or set()
-        self._on_data = on_data
+        self._on_frame = on_frame
 
     @property
     def server_endpoints(self) -> set[ServerEndpoint]:
@@ -300,22 +304,14 @@ class TcpReassembler:
         if len(payload) == 0:
             return
 
-        # Determine if this is a server->client packet
-        is_from_server = False
-
         # local_ips only used as pre-filter: drop packets not destined to us
         if self._local_ips and dst_ip not in self._local_ips:
             return
 
-        # Always use server endpoint detection (known endpoints + signature-based)
-        ep = ServerEndpoint(ip=src_ip, port=src_port)
-        if ep in self._server_endpoints:
-            is_from_server = True
-        else:
-            if self._detect_server(src_ip, src_port, payload):
-                is_from_server = True
-
-        if not is_from_server:
+        endpoint = ServerEndpoint(ip=src_ip, port=src_port)
+        if endpoint not in self._server_endpoints and not self._detect_server(
+            endpoint, payload
+        ):
             return
 
         key = StreamKey(src_ip, src_port, dst_ip, dst_port)
@@ -330,131 +326,36 @@ class TcpReassembler:
             stream.reset()
 
         reassembled = stream.process_segment(seq, payload)
-        if reassembled:
-            self._on_data(reassembled)
+        for frame in stream.frames.feed(reassembled):
+            self._on_frame(frame)
 
-    def _detect_server(self, src_ip: str, src_port: int, payload: bytes) -> bool:
+    def _detect_server(self, endpoint: ServerEndpoint, payload: bytes) -> bool:
         """Attempt to detect the game server from packet content.
 
-        Uses three methods (checked in order):
-        1. Login return signature (only seen during initial login)
-        2. Server signature bytes in nested frames
-        3. Valid message envelope heuristic (Notify/FrameDown with matching length)
+        Accepts the login return signature, which precedes the first WorldNtf
+        message of a session, or any segment that carries a WorldNtf message.
 
         Args:
-            src_ip: Source IP address.
-            src_port: Source port.
+            endpoint: Source endpoint of the packet.
             payload: Packet payload.
 
         Returns:
-            True if server was detected (packet consumed).
+            True if the endpoint is a game server.
         """
-        # Method B: Login return signature (simpler, check first)
-        if len(payload) >= 24 and payload[3] == 0x62:
-            if (
-                payload[:10] == LOGIN_RETURN_PREFIX
-                and payload[14:20] == LOGIN_RETURN_MID
-            ):
-                self._set_server(src_ip, src_port)
-                logger.info(f"Game server detected (login return): {src_ip}:{src_port}")
-                return True
-
-        # Method A: Server signature in nested frame data
-        if len(payload) > 10 and payload[4] == 0x00:
-            # Skip first 10 bytes, then scan for signature in remaining data
-            inner = payload[10:]
-            if self._scan_for_server_signature(inner):
-                self._set_server(src_ip, src_port)
-                logger.info(
-                    f"Game server detected (server signature): {src_ip}:{src_port}"
-                )
-                return True
-
-        # Method C: Valid message envelope heuristic
-        # If the first 6 bytes look like a valid frame header with a server-side
-        # message type (Notify or FrameDown), treat this as the server.
-        if self._detect_by_message_envelope(payload):
-            self._set_server(src_ip, src_port)
-            logger.info(f"Game server detected (message envelope): {src_ip}:{src_port}")
-            return True
-
-        return False
-
-    @staticmethod
-    def _detect_by_message_envelope(payload: bytes) -> bool:
-        """Detect server by checking if payload starts with a valid message envelope.
-
-        A valid server message has:
-        - 4-byte big-endian length that matches (or is close to) the payload size
-        - 2-byte type where bits 0-14 are Notify(2) or FrameDown(6)
-
-        Args:
-            payload: Packet payload.
-
-        Returns:
-            True if payload looks like a valid server message.
-        """
-        if len(payload) < 6:
+        if (
+            len(payload) >= 24
+            and payload[:10] == LOGIN_RETURN_PREFIX
+            and payload[14:20] == LOGIN_RETURN_MID
+        ):
+            reason = "login return"
+        elif carries_world_ntf(payload):
+            reason = "WorldNtf message"
+        else:
             return False
 
-        frame_size = int.from_bytes(payload[:4], "big")
-        if frame_size < 6 or frame_size > 0x0FFFFF:
-            return False
-
-        # Frame size should be <= payload length (could be start of larger frame,
-        # but should at least not be wildly larger)
-        # Allow some tolerance: frame might span multiple TCP segments
-        # But if the frame size is reasonable and <= 1MB, accept it
-        type_raw = int.from_bytes(payload[4:6], "big")
-        msg_type = type_raw & 0x7FFF
-
-        # Only accept server-to-client message types
-        return msg_type in (
-            2,  # Notify
-            3,  # Return
-            6,  # FrameDown
-        )
-
-    def _scan_for_server_signature(self, data: bytes) -> bool:
-        """Scan data for the server signature pattern.
-
-        Parses nested 4-byte length-prefixed frames and checks for the
-        signature at offset 5 within inner frame data.
-
-        Args:
-            data: Data to scan.
-
-        Returns:
-            True if server signature is found.
-        """
-        offset = 0
-        while offset + 4 <= len(data):
-            if offset + 4 > len(data):
-                break
-            frame_size = int.from_bytes(data[offset : offset + 4], "big")
-            if frame_size < 4 or frame_size > 0x0FFFFF:
-                break
-            if offset + frame_size > len(data):
-                break
-            frame_data = data[offset + 4 : offset + frame_size]
-            if (
-                len(frame_data) >= 11
-                and frame_data[5 : 5 + len(SERVER_SIGNATURE)] == SERVER_SIGNATURE
-            ):
-                return True
-            offset += frame_size
-        return False
-
-    def _set_server(self, ip: str, port: int) -> None:
-        """Record the server endpoint and reset stream state.
-
-        Args:
-            ip: Server IP address.
-            port: Server port.
-        """
-        self._server_endpoints.add(ServerEndpoint(ip=ip, port=port))
-        # Clear all existing streams on new server detection
-        self._streams.clear()
+        self._server_endpoints.add(endpoint)
+        logger.info(f"Game server detected ({reason}): {endpoint.ip}:{endpoint.port}")
+        return True
 
     def reset(self) -> None:
         """Reset all state including server detection."""

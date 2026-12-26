@@ -1,6 +1,6 @@
 """Game protocol message framing, envelope parsing, and zstd decompression.
 
-Parses the reassembled TCP byte stream into individual messages, extracts
+Splits reassembled TCP byte streams into individual messages, extracts
 the protocol envelope (type, service UUID, method ID), decompresses zstd payloads,
 and routes Notify messages to registered handlers.
 
@@ -30,6 +30,21 @@ ZSTD_MAX_OUTPUT_SIZE = 32 * 1024 * 1024  # 32MB
 # Message type flag for zstd compression
 ZSTD_COMPRESSION_FLAG = 0x8000
 
+# Frame header: [4B total size, including itself][2B type]
+FRAME_HEADER = struct.Struct(">IH")
+MAX_FRAME_SIZE = 0x0FFFFF
+# Largest incomplete frame to wait for while out of sync. A false header may claim
+# up to MAX_FRAME_SIZE, which would hold back every later message until it fills.
+MAX_UNSYNCED_FRAME_SIZE = 0x4000
+# Live captures contain type 7, which MessageType does not name, so header checks
+# accept a small range instead of only the enum values.
+MAX_FRAME_KIND = 0x0F
+
+# serverSequenceId between a FrameDown header and its nested frames
+FRAME_DOWN_SEQUENCE_SIZE = 4
+
+WORLD_NTF_MARKER = struct.pack(">Q", WORLD_NTF_SERVICE_UUID)
+
 
 class MessageType(enum.IntEnum):
     """Protocol message type enum.
@@ -51,11 +66,137 @@ class MessageType(enum.IntEnum):
 MessageHandler = Callable[[int, int, bytes], None]
 
 
+def read_frame_header(
+    data: bytes | bytearray, offset: int = 0
+) -> tuple[int, int] | None:
+    """Read the frame header at ``offset``.
+
+    Args:
+        data: Buffer to read from.
+        offset: Position of the header.
+
+    Returns:
+        Tuple of (frame size, raw type), or None if no plausible header is there.
+    """
+    if len(data) - offset < FRAME_HEADER.size:
+        return None
+    size, type_raw = FRAME_HEADER.unpack_from(data, offset)
+    kind = type_raw & ~ZSTD_COMPRESSION_FLAG
+    if FRAME_HEADER.size <= size <= MAX_FRAME_SIZE and 0 < kind <= MAX_FRAME_KIND:
+        return size, type_raw
+    return None
+
+
+def _has_world_ntf_header(data: bytes) -> bool:
+    """Check whether a Notify header addressed to WorldNtf occurs in ``data``."""
+    index = data.find(WORLD_NTF_MARKER)
+    while index != -1:
+        start = index - FRAME_HEADER.size
+        header = read_frame_header(data, start) if start >= 0 else None
+        if header is not None and header[1] & ~ZSTD_COMPRESSION_FLAG == MessageType.NOTIFY:
+            return True
+        index = data.find(WORLD_NTF_MARKER, index + 1)
+    return False
+
+
+def carries_world_ntf(payload: bytes) -> bool:
+    """Check whether a single TCP segment carries a WorldNtf message.
+
+    Only the game server sends these, so this identifies its endpoint even when
+    capture starts in the middle of a session.
+
+    Args:
+        payload: TCP payload of one segment. It may end in the middle of a frame.
+
+    Returns:
+        True if a WorldNtf header is present, either in plain bytes or inside a
+        compressed FrameDown that starts on a frame boundary of the segment.
+    """
+    if _has_world_ntf_header(payload):
+        return True
+
+    offset = 0
+    while (header := read_frame_header(payload, offset)) is not None:
+        size, type_raw = header
+        if type_raw == MessageType.FRAME_DOWN | ZSTD_COMPRESSION_FLAG:
+            body_start = offset + FRAME_HEADER.size + FRAME_DOWN_SEQUENCE_SIZE
+            try:
+                # The streaming API also decodes the available part of a frame
+                # that continues in the next segment.
+                nested = (
+                    zstandard.ZstdDecompressor()
+                    .decompressobj()
+                    .decompress(payload[body_start : offset + size])
+                )
+            except zstandard.ZstdError:
+                return False
+            if _has_world_ntf_header(nested):
+                return True
+        offset += size
+    return False
+
+
+class FrameSplitter:
+    """Splits one direction of one TCP connection into length-prefixed frames.
+
+    Every connection needs its own instance: a frame may span several segments,
+    and segments of different connections interleave.
+    """
+
+    def __init__(self) -> None:
+        self._buffer = bytearray()
+        self._synced = True
+
+    def feed(self, data: bytes) -> list[bytes]:
+        """Append stream data and return the frames completed by it.
+
+        Bytes that cannot start a frame are skipped until the next plausible
+        header, which recovers framing after lost data.
+
+        Args:
+            data: Next contiguous bytes of the stream.
+
+        Returns:
+            Complete frames, including their headers.
+        """
+        buffer = self._buffer
+        buffer.extend(data)
+
+        frames: list[bytes] = []
+        offset = 0
+        skipped = 0
+        while len(buffer) - offset >= FRAME_HEADER.size:
+            header = read_frame_header(buffer, offset)
+            end = offset + header[0] if header is not None else 0
+            incomplete = end > len(buffer)
+            if header is None or (
+                incomplete and not self._synced and header[0] > MAX_UNSYNCED_FRAME_SIZE
+            ):
+                self._synced = False
+                offset += 1
+                skipped += 1
+                continue
+            if incomplete:
+                break
+            frames.append(bytes(buffer[offset:end]))
+            self._synced = True
+            offset = end
+
+        del buffer[:offset]
+        if skipped:
+            logger.debug(f"Frame resync: skipped {skipped} bytes")
+        return frames
+
+    def clear(self) -> None:
+        """Drop buffered bytes after the stream lost continuity."""
+        self._buffer.clear()
+        self._synced = False
+
+
 class MessageParser:
-    """Parses framed messages from a reassembled TCP byte stream.
+    """Parses complete message frames and routes them to handlers.
 
     Handles:
-    - 4-byte big-endian length-prefixed message framing
     - Protocol envelope extraction (message type, compression flag)
     - Zstd decompression for compressed payloads
     - FrameDown recursive unpacking
@@ -63,7 +204,6 @@ class MessageParser:
     """
 
     def __init__(self) -> None:
-        self._buffer = bytearray()
         self._handlers: dict[int, MessageHandler] = {}
         self._decompressor = zstandard.ZstdDecompressor()
 
@@ -76,58 +216,7 @@ class MessageParser:
         """
         self._handlers[service_uuid] = handler
 
-    def feed(self, data: bytes) -> None:
-        """Feed reassembled TCP data into the parser.
-
-        Buffers data and extracts complete messages as they become available.
-
-        Args:
-            data: Reassembled byte data from the TCP stream.
-        """
-        self._buffer.extend(data)
-        self._parse_frames()
-
-    def _parse_frames(self) -> None:
-        """Extract and process complete message frames from the buffer.
-
-        Each frame has a 4-byte big-endian length prefix that includes itself.
-        """
-        max_skip = 0
-        while len(self._buffer) >= 4:
-            packet_size = struct.unpack_from(">I", self._buffer, 0)[0]
-
-            # Validity check: size must be > 4 and <= 0x0FFFFF
-            if packet_size <= 4 or packet_size > 0x0FFFFF:
-                # Invalid frame - skip one byte and try to resync
-                self._buffer = self._buffer[1:]
-                max_skip += 1
-                if max_skip >= 4096:
-                    # Prevent runaway scanning on large junk buffers
-                    logger.debug(
-                        f"Frame resync: skipped {max_skip} bytes, clearing buffer"
-                    )
-                    self._buffer.clear()
-                    return
-                continue
-
-            if max_skip > 0:
-                logger.debug(
-                    f"Frame resync: skipped {max_skip} bytes before valid frame"
-                )
-                max_skip = 0
-
-            if len(self._buffer) < packet_size:
-                # Incomplete frame, wait for more data
-                break
-
-            frame = bytes(self._buffer[:packet_size])
-            self._buffer = self._buffer[packet_size:]
-            self._process_message(frame)
-
-        if max_skip > 0:
-            logger.debug(f"Frame resync: skipped {max_skip} bytes (buffer exhausted)")
-
-    def _process_message(self, frame: bytes) -> None:
+    def process_frame(self, frame: bytes) -> None:
         """Process a single complete message frame.
 
         Args:
@@ -218,7 +307,7 @@ class MessageParser:
             if offset + nested_size > len(data):
                 break
             nested_frame = data[offset : offset + nested_size]
-            self._process_message(nested_frame)
+            self.process_frame(nested_frame)
             offset += nested_size
 
     def _decompress_zstd(self, data: bytes) -> bytes | None:
@@ -263,7 +352,3 @@ class MessageParser:
         except zstandard.ZstdError:
             logger.debug("Zstd decompression failed")
             return None
-
-    def reset(self) -> None:
-        """Reset parser state (buffer only, handlers preserved)."""
-        self._buffer.clear()

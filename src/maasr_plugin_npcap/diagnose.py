@@ -7,10 +7,10 @@ Run this standalone (with admin privileges for packet sniffing) to:
 4. Print position data as it's extracted
 
 Usage (as admin):
-    python -m agent.utils.packet_capture.diagnose [--capture SECONDS] [--replay FILE]
-    python -m agent.utils.packet_capture.diagnose --capture 30     # Capture 30s of traffic
-    python -m agent.utils.packet_capture.diagnose --replay dump.bin # Replay from file
-    python -m agent.utils.packet_capture.diagnose                   # Live mode (capture + process)
+    uv run --extra dev python -m maasr_plugin_npcap.diagnose --ports-only          # Port discovery
+    uv run --extra dev python -m maasr_plugin_npcap.diagnose --capture 30          # Capture 30s of traffic
+    uv run --extra dev python -m maasr_plugin_npcap.diagnose --replay packet_dump.pkl  # Replay from file
+    uv run --extra dev python -m maasr_plugin_npcap.diagnose                       # Live mode (capture + process)
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ def capture_packets(duration: float, output_file: str) -> None:
 
     ports = diagnose_ports()
     if not ports.has_ports:
-        print("ERROR: No game ports found. Is the game running?")
+        print("ERROR: No game ports found. Is the game client or MuMu running?")
         return
 
     bpf = build_bpf_filter(ports)
@@ -151,20 +151,16 @@ def replay_packets(input_file: str) -> None:
     # Counters
     stats = {
         "tcp_packets": 0,
-        "reassembled_calls": 0,
-        "messages_parsed": 0,
+        "frames_parsed": 0,
         "world_ntf_calls": 0,
         "positions_found": 0,
         "player_info_updates": 0,
         "errors": 0,
     }
 
-    # Wrap message_parser.feed to count
-    original_feed = message_parser.feed
-
-    def counting_feed(data_bytes: bytes) -> None:
-        stats["reassembled_calls"] += 1
-        original_feed(data_bytes)
+    def counting_frame(frame: bytes) -> None:
+        stats["frames_parsed"] += 1
+        message_parser.process_frame(frame)
 
     # Wrap position handler to count
     original_handler = player_tracker.handle_world_ntf
@@ -187,7 +183,7 @@ def replay_packets(input_file: str) -> None:
     player_tracker.on_position_update(on_position)
     player_tracker.on_player_info_update(on_player_info)
 
-    tcp_reassembler = TcpReassembler(on_data=counting_feed, local_ips=local_ips)
+    tcp_reassembler = TcpReassembler(on_frame=counting_frame, local_ips=local_ips)
 
     # Process each packet
     for i, pkt in enumerate(packets):
@@ -243,7 +239,7 @@ def live_mode() -> None:
 
     ports = diagnose_ports()
     if not ports.has_ports:
-        print("ERROR: No game ports found. Is the game running?")
+        print("ERROR: No game ports found. Is the game client or MuMu running?")
         return
 
     print("=" * 60)

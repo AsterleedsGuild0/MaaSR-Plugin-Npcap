@@ -4,8 +4,8 @@ Starts live packet capture and prints all known player information
 (position, name, profession, level, HP, etc.) every few seconds.
 
 Usage (as admin):
-    python -m agent.utils.packet_capture.test_live
-    python -m agent.utils.packet_capture.test_live --interval 3
+    uv run --extra dev python -m maasr_plugin_npcap.test_live
+    uv run --extra dev python -m maasr_plugin_npcap.test_live --interval 3
 """
 
 from __future__ import annotations

@@ -81,7 +81,9 @@ class PacketCapture:
         # Pipeline components
         self._player_tracker = PlayerTracker()
         self._message_parser = MessageParser()
-        self._tcp_reassembler = TcpReassembler(on_data=self._message_parser.feed)
+        self._tcp_reassembler = TcpReassembler(
+            on_frame=self._message_parser.process_frame
+        )
 
         # Register WorldNtf handler
         self._message_parser.register_handler(
@@ -209,7 +211,6 @@ class PacketCapture:
         Useful when the game reconnects or switches servers.
         """
         self._tcp_reassembler.reset()
-        self._message_parser.reset()
         self._player_tracker.reset()
         logger.info("PacketCapture state reset")
 
@@ -312,12 +313,11 @@ class PacketCapture:
         if new_ifaces:
             logger.info(f"Sniffing on interfaces: {new_ifaces}")
 
-        # Reset TCP reassembly and message parser state.  The old
-        # connection's sequence numbers and partial frame buffers are
-        # invalid for the new capture session.  PlayerTracker state
-        # (position, player info) is deliberately preserved.
+        # Reset TCP reassembly state.  The old connections' sequence
+        # numbers and partial frames are invalid for the new capture
+        # session.  PlayerTracker state (position, player info) is
+        # deliberately preserved.
         self._tcp_reassembler.reset()
-        self._message_parser.reset()
 
         # Restart sniffer with new filter / interfaces
         self._stop_sniffer()

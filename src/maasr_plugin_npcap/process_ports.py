@@ -14,8 +14,15 @@ from dataclasses import dataclass, field
 
 from maasr_plugin_npcap.logger import logger
 
-# Game process names (without .exe extension)
-GAME_PROCESS_NAMES: list[str] = ["star", "BPSR_STEAM", "BPSR_EPIC", "BPSR"]
+# Processes that own the game's sockets (without .exe extension). For the MuMu
+# emulator in NAT mode that is the VM process, not the emulator window.
+GAME_PROCESS_NAMES: list[str] = [
+    "star",
+    "BPSR_STEAM",
+    "BPSR_EPIC",
+    "BPSR",
+    "MuMuVMMHeadless",
+]
 _GAME_PROCESS_NAMES_UPPER: set[str] = {n.upper() for n in GAME_PROCESS_NAMES}
 
 # --- Windows API constants ---
